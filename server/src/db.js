@@ -25,6 +25,8 @@ const schema = `
     monthly_price REAL NOT NULL,
     land_use TEXT NOT NULL,
     description TEXT NOT NULL,
+    amenities TEXT NOT NULL DEFAULT '',
+    gallery_images TEXT NOT NULL DEFAULT '[]',
     image_url TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'available' CHECK(status IN ('available', 'leased')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -41,6 +43,15 @@ const schema = `
     listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
     message TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new', 'reviewed', 'closed')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS site_visits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+    scheduled_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'requested' CHECK(status IN ('requested', 'confirmed', 'cancelled', 'completed', 'declined')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE IF NOT EXISTS conversations (
@@ -89,7 +100,7 @@ const initialListings = [
     image_url: 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85&sat=-35',
   },
   {
-    title: 'A little room to grow',
+    title: 'Jaipur farmland for lease',
     location: 'Jaipur, Rajasthan',
     area_acres: 3.1,
     monthly_price: 14500,
@@ -128,6 +139,8 @@ const db = {
     ensureColumn('users', 'share_city', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('users', 'share_bio', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('listings', 'benefits', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn('listings', 'amenities', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn('listings', 'gallery_images', "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn('listings', 'owner_name', "TEXT NOT NULL DEFAULT ''");
     ensureColumn('listings', 'owner_email', "TEXT NOT NULL DEFAULT ''");
 
@@ -151,6 +164,7 @@ const db = {
       }
       insert.free();
     }
+    sqlite.run("UPDATE listings SET title = 'Jaipur farmland for lease' WHERE title = 'A little room to grow'");
     persist();
   },
   exec(sql) {

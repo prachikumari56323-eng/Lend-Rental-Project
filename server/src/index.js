@@ -3,15 +3,18 @@ const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const { timingSafeEqual } = require('node:crypto');
 const path = require('node:path');
 const db = require('./db');
 
 const app = express();
 const port = Number(process.env.PORT) || 4000;
 const jwtSecret = process.env.JWT_SECRET || 'local-development-secret-change-me';
+const adminSignupKey = (process.env.ADMIN_SIGNUP_KEY || '').trim();
+const landUseTypes = ['Agriculture', 'Residential', 'Orchard', 'Commercial', 'Recreation'];
 
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173' }));
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 function publicUser(user) {
   return { id: user.id, name: user.name, email: user.email, role: user.role };
@@ -51,11 +54,23 @@ function optionalAuthenticate(req, res, next) {
   return next();
 }
 
-function listingResponse(listing, includeOwnerEmail = false) {
+function listingResponse(listing, includeOwnerEmail = false, isFavorite = false) {
   if (!listing) return listing;
   const result = { ...listing };
+  result.gallery_images = JSON.parse(listing.gallery_images || '[]');
+  if (!Array.isArray(result.gallery_images)) result.gallery_images = [];
+  result.images = [...new Set([listing.image_url, ...result.gallery_images].filter(Boolean))];
+  result.is_favorite = Boolean(isFavorite || listing.is_favorite);
   if (!includeOwnerEmail) delete result.owner_email;
   return result;
+}
+
+function isValidListingImage(value) {
+  if (typeof value !== 'string') return false;
+  if (/^https?:\/\//i.test(value)) return true;
+  if (!/^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(value)) return false;
+  const base64 = value.slice(value.indexOf(',') + 1);
+  return Math.ceil(base64.length * 3 / 4) <= 2 * 1024 * 1024;
 }
 
 function profileResponse(user, isOwner = false) {
@@ -77,12 +92,20 @@ function validateListing(body) {
   for (const key of required) {
     if (typeof body[key] !== 'string' || !body[key].trim()) return `Please provide ${key.replace('_', ' ')}.`;
   }
+  if (!landUseTypes.includes(body.land_use.trim())) return 'Choose a supported land category.';
+  if (/\b(room|rooms|house|houses|apartment|apartments|flat|flats|bedroom|bedrooms)\b/i.test(body.title.trim())) {
+    return 'Please use a title that clearly describes land.';
+  }
   if (body.owner_name.trim().length > 100 || body.benefits.trim().length > 1000) return 'Owner name or land benefits are too long.';
+  if (body.amenities !== undefined && (typeof body.amenities !== 'string' || body.amenities.length > 1000)) return 'Amenities must be text under 1000 characters.';
   if (!isGmailAddress(body.owner_email.trim())) return 'Land owner email must end with @gmail.com.';
   if (!Number.isFinite(Number(body.area_acres)) || Number(body.area_acres) <= 0) return 'Area must be greater than zero.';
   if (!Number.isFinite(Number(body.monthly_price)) || Number(body.monthly_price) < 0) return 'Monthly rent must be zero or more.';
-  if (body.image_url !== undefined && typeof body.image_url !== 'string') return 'Image must be a URL or uploaded image.';
-  if (body.image_url && !/^https?:\/\//i.test(body.image_url) && !/^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(body.image_url)) return 'Choose a valid image URL or image file.';
+  if (body.image_url && !isValidListingImage(body.image_url)) return 'Choose a valid image URL or an image file smaller than 2 MB.';
+  if (body.gallery_images !== undefined) {
+    if (!Array.isArray(body.gallery_images) || body.gallery_images.length > 4) return 'Add no more than four extra gallery photos.';
+    if (body.gallery_images.some((image) => !isValidListingImage(image))) return 'Gallery photos must be valid image URLs or files smaller than 2 MB.';
+  }
   return null;
 }
 
@@ -133,6 +156,36 @@ app.post('/api/auth/register', async (req, res) => {
   return res.status(201).json({ token: createToken(user), user });
 });
 
+app.post('/api/auth/admin-register', async (req, res) => {
+  if (Buffer.byteLength(adminSignupKey, 'utf8') < 24) {
+    return res.status(503).json({ error: 'Admin account creation is disabled until a secure ADMIN_SIGNUP_KEY is configured.' });
+  }
+  const inviteCode = typeof req.body.invite_code === 'string' ? req.body.invite_code : '';
+  const suppliedKey = Buffer.from(inviteCode, 'utf8');
+  const expectedKey = Buffer.from(adminSignupKey, 'utf8');
+  if (suppliedKey.length > 256 || suppliedKey.length !== expectedKey.length || !timingSafeEqual(suppliedKey, expectedKey)) {
+    return res.status(401).json({ error: 'The admin invitation code is incorrect.' });
+  }
+
+  const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body.password === 'string' ? req.body.password : '';
+  if (name.length < 2 || name.length > 80) return res.status(400).json({ error: 'Name must be between 2 and 80 characters.' });
+  if (!isGmailAddress(email)) return res.status(400).json({ error: 'Use an email address ending in @gmail.com.' });
+  if (password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ error: 'Password must be 8 to 72 bytes long.' });
+  }
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+    return res.status(409).json({ error: 'An account with this email already exists.' });
+  }
+  const hash = await bcrypt.hash(password, 12);
+  const result = db.prepare('INSERT OR IGNORE INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)')
+    .run(name, email, hash, 'admin');
+  if (!result.changes) return res.status(409).json({ error: 'An account with this email already exists.' });
+  const user = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(result.lastInsertRowid);
+  return res.status(201).json({ token: createToken(user), user });
+});
+
 app.post('/api/auth/login', async (req, res) => {
   const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const password = typeof req.body.password === 'string' ? req.body.password : '';
@@ -159,41 +212,133 @@ app.get('/api/auth/me', authenticate, (req, res) => {
 app.get('/api/listings', optionalAuthenticate, (req, res) => {
   const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
   const use = typeof req.query.use === 'string' ? req.query.use.trim() : '';
-  const where = ["status = 'available'"];
+  const amenities = typeof req.query.amenities === 'string' ? req.query.amenities.trim() : '';
+  const status = typeof req.query.status === 'string' ? req.query.status : 'available';
+  const sort = typeof req.query.sort === 'string' ? req.query.sort : 'newest';
+  const numericFilters = [
+    ['min_price', req.query.min_price],
+    ['max_price', req.query.max_price],
+    ['min_area', req.query.min_area],
+    ['max_area', req.query.max_area],
+  ];
+  const parsedFilters = {};
+  for (const [key, value] of numericFilters) {
+    if (value === undefined || value === '') continue;
+    const number = Number(value);
+    if (!Number.isFinite(number) || number < 0) return res.status(400).json({ error: `${key.replace('_', ' ')} must be a non-negative number.` });
+    parsedFilters[key] = number;
+  }
+  if (parsedFilters.min_price > parsedFilters.max_price) return res.status(400).json({ error: 'Minimum price cannot exceed maximum price.' });
+  if (parsedFilters.min_area > parsedFilters.max_area) return res.status(400).json({ error: 'Minimum area cannot exceed maximum area.' });
+  const allowedStatuses = ['available', 'leased', 'all'];
+  if (!allowedStatuses.includes(status)) return res.status(400).json({ error: 'Choose a valid availability status.' });
+  const sortOrders = {
+    newest: 'created_at DESC, id DESC',
+    price_low: 'monthly_price ASC, id DESC',
+    price_high: 'monthly_price DESC, id DESC',
+    area_low: 'area_acres ASC, id DESC',
+    area_high: 'area_acres DESC, id DESC',
+    random: 'RANDOM()',
+  };
+  if (!Object.prototype.hasOwnProperty.call(sortOrders, sort)) return res.status(400).json({ error: 'Choose a valid sort order.' });
+
+  const where = [];
   const params = [];
+  where.push('land_use IN (?, ?, ?, ?, ?)');
+  params.push(...landUseTypes);
+  if (status !== 'all') {
+    where.push('status = ?');
+    params.push(status);
+  }
   if (search) {
-    where.push('(title LIKE ? OR location LIKE ? OR description LIKE ?)');
-    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    where.push('(title LIKE ? OR location LIKE ? OR description LIKE ? OR benefits LIKE ? OR amenities LIKE ?)');
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
   }
   if (use && use !== 'All types') {
     where.push('land_use = ?');
     params.push(use);
   }
-  const listings = db.prepare(`SELECT * FROM listings WHERE ${where.join(' AND ')} ORDER BY RANDOM()`).all(...params)
+  if (parsedFilters.min_price !== undefined) { where.push('monthly_price >= ?'); params.push(parsedFilters.min_price); }
+  if (parsedFilters.max_price !== undefined) { where.push('monthly_price <= ?'); params.push(parsedFilters.max_price); }
+  if (parsedFilters.min_area !== undefined) { where.push('area_acres >= ?'); params.push(parsedFilters.min_area); }
+  if (parsedFilters.max_area !== undefined) { where.push('area_acres <= ?'); params.push(parsedFilters.max_area); }
+  if (amenities) { where.push('LOWER(amenities) LIKE ?'); params.push(`%${amenities.toLowerCase()}%`); }
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const favoriteSelect = req.user?.role === 'user'
+    ? 'EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = ? AND f.listing_id = listings.id) AS is_favorite'
+    : '0 AS is_favorite';
+  const listingParams = req.user?.role === 'user' ? [req.user.id, ...params] : params;
+  const listings = db.prepare(`SELECT listings.*, ${favoriteSelect} FROM listings ${whereSql} ORDER BY ${sortOrders[sort]}`).all(...listingParams)
     .map((listing) => listingResponse(listing, req.user?.role === 'user'));
   return res.json({ listings });
 });
 
 app.get('/api/listings/:id', optionalAuthenticate, (req, res) => {
-  const listing = db.prepare('SELECT * FROM listings WHERE id = ?').get(req.params.id);
+  const listing = db.prepare('SELECT * FROM listings WHERE id = ? AND land_use IN (?, ?, ?, ?, ?)')
+    .get(req.params.id, ...landUseTypes);
   if (!listing) return res.status(404).json({ error: 'Listing not found.' });
-  return res.json({ listing: listingResponse(listing, req.user?.role === 'user') });
+  const isFavorite = req.user?.role === 'user'
+    && Boolean(db.prepare('SELECT 1 FROM favorites WHERE user_id = ? AND listing_id = ?').get(req.user.id, listing.id));
+  return res.json({ listing: listingResponse(listing, req.user?.role === 'user', isFavorite) });
 });
 
 app.get('/api/dashboard', authenticate, requireRole('user'), (req, res) => {
   const favorites = db.prepare(`
     SELECT l.* FROM listings l JOIN favorites f ON f.listing_id = l.id
-    WHERE f.user_id = ? ORDER BY f.created_at DESC
-  `).all(req.user.id);
+    WHERE f.user_id = ? AND l.land_use IN (?, ?, ?, ?, ?) ORDER BY f.created_at DESC
+  `).all(req.user.id, ...landUseTypes);
   const inquiries = db.prepare(`
     SELECT i.*, l.title AS listing_title, l.location AS listing_location
     FROM inquiries i JOIN listings l ON l.id = i.listing_id
-    WHERE i.user_id = ? ORDER BY i.created_at DESC
-  `).all(req.user.id);
+    WHERE i.user_id = ? AND l.land_use IN (?, ?, ?, ?, ?) ORDER BY i.created_at DESC
+  `).all(req.user.id, ...landUseTypes);
+  const siteVisits = db.prepare(`
+    SELECT v.*, l.title AS listing_title, l.location AS listing_location
+    FROM site_visits v JOIN listings l ON l.id = v.listing_id
+    WHERE v.user_id = ? AND l.land_use IN (?, ?, ?, ?, ?) ORDER BY v.scheduled_at DESC
+  `).all(req.user.id, ...landUseTypes);
   return res.json({
-    favorites: favorites.map((listing) => listingResponse(listing, true)),
+    favorites: favorites.map((listing) => listingResponse(listing, true, true)),
     inquiries,
+    site_visits: siteVisits,
   });
+});
+
+app.post('/api/site-visits', authenticate, requireRole('user'), (req, res) => {
+  const listingId = Number(req.body.listing_id);
+  const scheduledAt = typeof req.body.scheduled_at === 'string' ? req.body.scheduled_at : '';
+  const notes = typeof req.body.notes === 'string' ? req.body.notes.trim() : '';
+  const timestamp = Date.parse(scheduledAt);
+  const listing = Number.isInteger(listingId)
+    ? db.prepare("SELECT id FROM listings WHERE id = ? AND status = 'available' AND land_use IN (?, ?, ?, ?, ?)")
+      .get(listingId, ...landUseTypes)
+    : null;
+  if (!listing) return res.status(400).json({ error: 'Choose an available listing to visit.' });
+  if (!scheduledAt || !Number.isFinite(timestamp) || timestamp <= Date.now()) {
+    return res.status(400).json({ error: 'Choose a site visit time in the future.' });
+  }
+  if (timestamp > Date.now() + 365 * 24 * 60 * 60 * 1000) {
+    return res.status(400).json({ error: 'Site visits can only be scheduled up to one year ahead.' });
+  }
+  if (notes.length > 500) return res.status(400).json({ error: 'Visit notes must be 500 characters or fewer.' });
+  const duplicate = db.prepare(`
+    SELECT id FROM site_visits
+    WHERE user_id = ? AND listing_id = ? AND scheduled_at = ? AND status IN ('requested', 'confirmed')
+  `).get(req.user.id, listingId, new Date(timestamp).toISOString());
+  if (duplicate) return res.status(409).json({ error: 'You already requested a visit for this time.' });
+  const visit = db.prepare(`
+    INSERT INTO site_visits (user_id, listing_id, scheduled_at, notes)
+    VALUES (?, ?, ?, ?)
+  `).run(req.user.id, listingId, new Date(timestamp).toISOString(), notes);
+  return res.status(201).json({ visit_id: visit.lastInsertRowid, status: 'requested', message: 'Your site visit request has been sent.' });
+});
+
+app.patch('/api/site-visits/:id/cancel', authenticate, requireRole('user'), (req, res) => {
+  const visit = db.prepare('SELECT id, status FROM site_visits WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  if (!visit) return res.status(404).json({ error: 'Site visit request not found.' });
+  if (visit.status !== 'requested') return res.status(409).json({ error: 'Only requested site visits can be cancelled.' });
+  db.prepare("UPDATE site_visits SET status = 'cancelled' WHERE id = ?").run(visit.id);
+  return res.json({ status: 'cancelled' });
 });
 
 app.get('/api/profile', authenticate, requireRole('user'), (req, res) => {
@@ -235,7 +380,8 @@ app.get('/api/profiles/:id', authenticate, (req, res) => {
 });
 
 app.post('/api/favorites/:listingId', authenticate, requireRole('user'), (req, res) => {
-  const listing = db.prepare('SELECT id FROM listings WHERE id = ?').get(req.params.listingId);
+  const listing = db.prepare('SELECT id FROM listings WHERE id = ? AND land_use IN (?, ?, ?, ?, ?)')
+    .get(req.params.listingId, ...landUseTypes);
   if (!listing) return res.status(404).json({ error: 'Listing not found.' });
   db.prepare('INSERT OR IGNORE INTO favorites (user_id, listing_id) VALUES (?, ?)').run(req.user.id, listing.id);
   return res.status(201).json({ saved: true });
@@ -249,8 +395,9 @@ app.delete('/api/favorites/:listingId', authenticate, requireRole('user'), (req,
 app.post('/api/inquiries', authenticate, requireRole('user'), (req, res) => {
   const listingId = Number(req.body.listing_id);
   const message = typeof req.body.message === 'string' ? req.body.message.trim() : '';
-  if (!Number.isInteger(listingId) || !db.prepare('SELECT id FROM listings WHERE id = ?').get(listingId)) {
-    return res.status(400).json({ error: 'Choose a valid listing.' });
+  if (!Number.isInteger(listingId) || !db.prepare("SELECT id FROM listings WHERE id = ? AND status = 'available' AND land_use IN (?, ?, ?, ?, ?)")
+    .get(listingId, ...landUseTypes)) {
+    return res.status(400).json({ error: 'Choose an available listing.' });
   }
   if (message.length < 10 || message.length > 1000) {
     return res.status(400).json({ error: 'Your message must be between 10 and 1000 characters.' });
@@ -261,7 +408,8 @@ app.post('/api/inquiries', authenticate, requireRole('user'), (req, res) => {
 });
 
 app.post('/api/chat/listings/:listingId', authenticate, requireRole('user'), (req, res) => {
-  const listing = db.prepare("SELECT id FROM listings WHERE id = ? AND status = 'available'").get(req.params.listingId);
+  const listing = db.prepare("SELECT id FROM listings WHERE id = ? AND status = 'available' AND land_use IN (?, ?, ?, ?, ?)")
+    .get(req.params.listingId, ...landUseTypes);
   if (!listing) return res.status(404).json({ error: 'Available listing not found.' });
   db.prepare('INSERT OR IGNORE INTO conversations (listing_id, renter_id) VALUES (?, ?)')
     .run(listing.id, req.user.id);
@@ -327,7 +475,8 @@ app.get('/api/admin/overview', authenticate, requireRole('admin'), (req, res) =>
     renters: db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'user'").get().count,
     inquiries: db.prepare('SELECT COUNT(*) AS count FROM inquiries').get().count,
   };
-  const listings = db.prepare('SELECT * FROM listings ORDER BY created_at DESC, id DESC').all();
+  const listings = db.prepare('SELECT * FROM listings ORDER BY created_at DESC, id DESC').all()
+    .map((listing) => listingResponse(listing, true));
   const inquiries = db.prepare(`
     SELECT i.*, CASE WHEN u.share_name = 1 THEN u.name ELSE 'Private renter' END AS renter_name,
       l.title AS listing_title
@@ -341,15 +490,16 @@ app.post('/api/listings', authenticate, requireRole('admin'), (req, res) => {
   const error = validateListing(req.body);
   if (error) return res.status(400).json({ error });
   const result = db.prepare(`
-    INSERT INTO listings (title, location, area_acres, monthly_price, land_use, description, benefits, image_url, owner_name, owner_email)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO listings (title, location, area_acres, monthly_price, land_use, description, benefits, amenities, gallery_images, image_url, owner_name, owner_email)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     req.body.title.trim(), req.body.location.trim(), Number(req.body.area_acres),
     Number(req.body.monthly_price), req.body.land_use.trim(), req.body.description.trim(), req.body.benefits.trim(),
+    (req.body.amenities || '').trim(), JSON.stringify(req.body.gallery_images || []),
     (req.body.image_url || 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85').trim(),
     req.body.owner_name.trim(), req.body.owner_email.trim().toLowerCase(),
   );
-  return res.status(201).json({ listing: db.prepare('SELECT * FROM listings WHERE id = ?').get(result.lastInsertRowid) });
+  return res.status(201).json({ listing: listingResponse(db.prepare('SELECT * FROM listings WHERE id = ?').get(result.lastInsertRowid), true) });
 });
 
 app.put('/api/listings/:id', authenticate, requireRole('admin'), (req, res) => {
@@ -357,17 +507,18 @@ app.put('/api/listings/:id', authenticate, requireRole('admin'), (req, res) => {
   if (error) return res.status(400).json({ error });
   const result = db.prepare(`
     UPDATE listings SET title = ?, location = ?, area_acres = ?, monthly_price = ?,
-      land_use = ?, description = ?, benefits = ?, image_url = ?, owner_name = ?, owner_email = ?, status = ?
+      land_use = ?, description = ?, benefits = ?, amenities = ?, gallery_images = ?, image_url = ?, owner_name = ?, owner_email = ?, status = ?
     WHERE id = ?
   `).run(
     req.body.title.trim(), req.body.location.trim(), Number(req.body.area_acres),
     Number(req.body.monthly_price), req.body.land_use.trim(), req.body.description.trim(), req.body.benefits.trim(),
+    (req.body.amenities || '').trim(), JSON.stringify(req.body.gallery_images || []),
     (req.body.image_url || 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85').trim(),
     req.body.owner_name.trim(), req.body.owner_email.trim().toLowerCase(),
     req.body.status === 'leased' ? 'leased' : 'available', req.params.id,
   );
   if (!result.changes) return res.status(404).json({ error: 'Listing not found.' });
-  return res.json({ listing: db.prepare('SELECT * FROM listings WHERE id = ?').get(req.params.id) });
+  return res.json({ listing: listingResponse(db.prepare('SELECT * FROM listings WHERE id = ?').get(req.params.id), true) });
 });
 
 app.delete('/api/listings/:id', authenticate, requireRole('admin'), (req, res) => {

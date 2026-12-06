@@ -41,6 +41,16 @@ export function AuthProvider({ children }) {
     return result.user;
   }, []);
 
+  const registerAdmin = useCallback(async (details) => {
+    const result = await api('/auth/admin-register', {
+      method: 'POST',
+      body: JSON.stringify(details),
+    });
+    localStorage.setItem('lrental_token', result.token);
+    setUser(result.user);
+    return result.user;
+  }, []);
+
   const signOut = useCallback(() => {
     localStorage.removeItem('lrental_token');
     setUser(null);
@@ -50,7 +60,7 @@ export function AuthProvider({ children }) {
     setUser((current) => current ? { ...current, ...updates } : current);
   }, []);
 
-  const value = useMemo(() => ({ user, loading, signIn, register, signOut, updateUser }), [user, loading, signIn, register, signOut, updateUser]);
+  const value = useMemo(() => ({ user, loading, signIn, register, registerAdmin, signOut, updateUser }), [user, loading, signIn, register, registerAdmin, signOut, updateUser]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

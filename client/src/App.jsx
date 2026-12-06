@@ -1,13 +1,63 @@
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth } from './AuthContext.jsx';
 import { api, money } from './api.js';
 
 const fallbackImage = 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85';
+const defaultFilters = { min_price: '', max_price: '', min_area: '', max_area: '', amenities: '', status: 'available', sort: 'newest' };
+const CompareContext = createContext(null);
+
+function landUseLabel(landUse) {
+  return landUse === 'Residential' ? 'Residential land' : landUse;
+}
+
+function CompareProvider({ children }) {
+  const [ids, setIds] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('lrental_compare') || '[]');
+      return Array.isArray(saved) ? saved.filter(Number.isInteger).slice(0, 3) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => { localStorage.setItem('lrental_compare', JSON.stringify(ids)); }, [ids]);
+
+  function toggle(id) {
+    if (ids.includes(id)) {
+      setIds(ids.filter((item) => item !== id));
+      setNotice('');
+    } else if (ids.length >= 3) {
+      setNotice('Compare up to three places at a time.');
+    } else {
+      setIds([...ids, id]);
+      setNotice('');
+    }
+  }
+
+  function remove(id) {
+    setIds((current) => current.filter((item) => item !== id));
+    setNotice('');
+  }
+
+  return (
+    <CompareContext.Provider value={{ ids, toggle, remove, clear: () => { setIds([]); setNotice(''); }, notice }}>
+      {children}
+      {ids.length > 0 && <div className="compare-toolbar"><span>{ids.length} of 3 places selected{notice && <small>{notice}</small>}</span><Link className="button button-green" to="/compare">Compare places <span>↗</span></Link></div>}
+    </CompareContext.Provider>
+  );
+}
+
+function useCompare() {
+  return useContext(CompareContext);
+}
 
 function Header() {
   const { user, signOut } = useAuth();
+  const { ids: compareIds } = useCompare();
   const [dark, setDark] = useState(localStorage.getItem('lrental_theme') === 'dark');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const navigate = useNavigate();
 
   function toggleTheme() {
@@ -20,24 +70,27 @@ function Header() {
   return (
     <header className="site-header">
       <Link to="/" className="brand"><span className="brand-mark">L</span>Land-Rental<span className="brand-dot">.</span></Link>
-      <nav className="main-nav" aria-label="Main navigation">
-        <Link to="/#listings">Explore land</Link>
-        <Link to="/practicals">Lab practicals</Link>
-        {user?.role === 'user' && <Link to="/dashboard">My space</Link>}
-        {user?.role === 'user' && <Link to="/profile">My profile</Link>}
-        {user?.role === 'admin' && <Link to="/admin">Admin</Link>}
+      <nav id="primary-navigation" className={`main-nav ${mobileMenuOpen ? 'mobile-open' : ''}`} aria-label="Main navigation">
+        <Link to="/#listings" onClick={() => setMobileMenuOpen(false)}>Explore land</Link>
+        <Link to="/compare" onClick={() => setMobileMenuOpen(false)}>Compare{compareIds.length ? ` (${compareIds.length})` : ''}</Link>
+        <Link to="/practicals" onClick={() => setMobileMenuOpen(false)}>Lab practicals</Link>
+        {user?.role === 'user' && <Link to="/dashboard" onClick={() => setMobileMenuOpen(false)}>My space</Link>}
+        {user?.role === 'user' && <Link to="/profile" onClick={() => setMobileMenuOpen(false)}>My profile</Link>}
+        {user?.role === 'admin' && <Link to="/admin" onClick={() => setMobileMenuOpen(false)}>Admin</Link>}
+        {!user && <Link className="mobile-only-link" to="/login" onClick={() => setMobileMenuOpen(false)}>Log in</Link>}
       </nav>
       <div className="header-actions">
+        <button className="mobile-menu-toggle" onClick={() => setMobileMenuOpen(!mobileMenuOpen)} aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'} aria-expanded={mobileMenuOpen} aria-controls="primary-navigation">{mobileMenuOpen ? '×' : '☰'}</button>
         <button className="icon-button" onClick={toggleTheme} aria-label="Toggle color theme">{dark ? '☼' : '☾'}</button>
         {user ? (
           <>
             <span className="header-name">Hi, {user.name.split(' ')[0]}</span>
-            <button className="button button-outline button-small" onClick={() => { signOut(); navigate('/'); }}>Sign out</button>
+            <button className="button button-outline button-small" onClick={() => { signOut(); setMobileMenuOpen(false); navigate('/'); }}>Sign out</button>
           </>
         ) : (
           <>
             <Link className="header-login" to="/login">Log in</Link>
-            <Link className="button button-dark button-small" to="/register">Get started <span aria-hidden="true">↗</span></Link>
+            <Link className="button button-dark button-small" to="/register" onClick={() => setMobileMenuOpen(false)}>Get started <span aria-hidden="true">↗</span></Link>
           </>
         )}
       </div>
@@ -57,8 +110,11 @@ function Footer() {
 
 function ListingCard({ listing, saved = false, onFavorite }) {
   const { user } = useAuth();
-  const [favorite, setFavorite] = useState(saved);
+  const { ids: compareIds, toggle: toggleCompare } = useCompare();
+  const [favorite, setFavorite] = useState(saved || listing.is_favorite);
   const [error, setError] = useState('');
+
+  useEffect(() => { setFavorite(saved || Boolean(listing.is_favorite)); }, [listing.is_favorite, saved]);
 
   async function toggleFavorite(event) {
     event.preventDefault();
@@ -83,16 +139,18 @@ function ListingCard({ listing, saved = false, onFavorite }) {
       <Link to={`/listings/${listing.id}`} className="listing-link">
         <div className="listing-image-wrap">
           <img className="listing-image" src={listing.image_url || fallbackImage} alt={listing.title} />
-          <span className="image-tag">{listing.land_use}</span>
+          <span className="image-tag">{landUseLabel(listing.land_use)}</span>
         </div>
         <div className="listing-body">
           <div className="listing-location"><span>⌖</span> {listing.location}</div>
           <h3>{listing.title}</h3>
           <div className="listing-meta"><span>{listing.area_acres} acres</span><span className="meta-dot">·</span><span>Flexible lease</span></div>
+          {listing.amenities && <div className="listing-amenities">{listing.amenities.split(',').slice(0, 3).map((item) => <span key={item}>{item.trim()}</span>)}</div>}
           <div className="listing-price">{money(listing.monthly_price)}<small> / month</small><span className="card-arrow">↗</span></div>
         </div>
       </Link>
       <button className={`favorite-button ${favorite ? 'is-favorite' : ''}`} onClick={toggleFavorite} aria-label={favorite ? 'Remove from saved land' : 'Save land'} title={error || (favorite ? 'Remove saved listing' : 'Save listing')}>{favorite ? '♥' : '♡'}</button>
+      <button className={`compare-button ${compareIds.includes(listing.id) ? 'is-compared' : ''}`} onClick={() => toggleCompare(listing.id)} aria-pressed={compareIds.includes(listing.id)} aria-label={compareIds.includes(listing.id) ? 'Remove from compare' : 'Add to compare'} title={compareIds.includes(listing.id) ? 'Remove from compare' : 'Add to compare'}>⇄</button>
     </article>
   );
 }
@@ -103,13 +161,17 @@ function HomePage() {
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [useType, setUseType] = useState('All types');
+  const [filters, setFilters] = useState(defaultFilters);
 
-  async function loadListings(nextSearch = search, nextUse = useType) {
+  async function loadListings(nextSearch = search, nextUse = useType, nextFilters = filters) {
     setLoading(true);
     try {
       const params = new URLSearchParams();
       if (nextSearch) params.set('search', nextSearch);
       if (nextUse !== 'All types') params.set('use', nextUse);
+      Object.entries(nextFilters).forEach(([key, value]) => {
+        if (value !== '') params.set(key, value);
+      });
       const data = await api(`/listings?${params.toString()}`);
       setListings(data.listings);
       setError('');
@@ -127,13 +189,31 @@ function HomePage() {
     loadListings();
   }
 
+  function submitFilters(event) {
+    event.preventDefault();
+    loadListings();
+  }
+
+  function clearFilters() {
+    setSearch('');
+    setUseType('All types');
+    setFilters(defaultFilters);
+    loadListings('', 'All types', defaultFilters);
+  }
+
+  function shuffleListings() {
+    const shuffled = { ...filters, sort: 'random' };
+    setFilters(shuffled);
+    loadListings(search, useType, shuffled);
+  }
+
   return (
     <>
       <section className="hero">
         <div className="hero-copy">
           <div className="eyebrow"><span className="eyebrow-line" /> A better way to find your ground</div>
           <h1>Land for your<br /><em>next big thing.</em></h1>
-          <p>From a first harvest to a fresh start. Find flexible land leases that make room for what you want to grow.</p>
+          <p>From a first harvest to a fresh start. Find flexible land leases to help your plans take root.</p>
           <a className="button button-dark hero-button" href="#listings">Explore available land <span>↓</span></a>
           <div className="hero-proof"><div className="avatar-stack"><span>R</span><span>A</span><span>M</span></div><div><strong>Good things start somewhere.</strong><small>Find a place to begin.</small></div></div>
         </div>
@@ -142,7 +222,7 @@ function HomePage() {
           <div className="hero-image-note"><span className="note-spark">✳</span><span>More than land.<br /><strong>A place to begin.</strong></span></div>
           <div className="hero-image-index">01 <span>/</span> 04</div>
         </div>
-        <div className="hero-side-label">LAND THAT LEAVES ROOM TO GROW</div>
+        <div className="hero-side-label">LAND THAT HELPS PLANS GROW</div>
       </section>
 
       <section className="search-section" id="listings">
@@ -152,19 +232,29 @@ function HomePage() {
         </div>
         <form className="search-bar" onSubmit={submitSearch}>
           <label className="search-field"><span>⌕</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search by area, city or land type" aria-label="Search listings by area" /></label>
-          <label className="select-field"><span>LAND TYPE</span><select value={useType} onChange={(event) => { setUseType(event.target.value); loadListings(search, event.target.value); }}><option>All types</option><option>Agriculture</option><option>Orchard</option><option>Commercial</option><option>Recreation</option></select></label>
+          <label className="select-field"><span>LAND TYPE</span><select value={useType} onChange={(event) => { setUseType(event.target.value); loadListings(search, event.target.value); }}><option>All types</option><option>Agriculture</option><option value="Residential">Residential land</option><option>Orchard</option><option>Commercial</option><option>Recreation</option></select></label>
           <button className="button button-green search-submit" type="submit">Find land <span>↗</span></button>
         </form>
-        <div className="results-top"><span>{loading ? 'Finding available land…' : `${listings.length} ${listings.length === 1 ? 'place' : 'places'} to begin`}</span><button className="shuffle-button" onClick={() => loadListings()} type="button">Show another mix ↻</button></div>
+        <form className="advanced-filters" onSubmit={submitFilters}>
+          <label className="filter-field">MIN. RENT<input type="number" min="0" step="500" value={filters.min_price} onChange={(event) => setFilters({ ...filters, min_price: event.target.value })} placeholder="₹ any" /></label>
+          <label className="filter-field">MAX. RENT<input type="number" min="0" step="500" value={filters.max_price} onChange={(event) => setFilters({ ...filters, max_price: event.target.value })} placeholder="₹ any" /></label>
+          <label className="filter-field">MIN. AREA<input type="number" min="0" step="0.1" value={filters.min_area} onChange={(event) => setFilters({ ...filters, min_area: event.target.value })} placeholder="Acres" /></label>
+          <label className="filter-field">MAX. AREA<input type="number" min="0" step="0.1" value={filters.max_area} onChange={(event) => setFilters({ ...filters, max_area: event.target.value })} placeholder="Acres" /></label>
+          <label className="filter-field">AMENITIES<input value={filters.amenities} onChange={(event) => setFilters({ ...filters, amenities: event.target.value })} placeholder="Water, road access…" /></label>
+          <label className="filter-field">AVAILABILITY<select value={filters.status} onChange={(event) => setFilters({ ...filters, status: event.target.value })}><option value="available">Available</option><option value="leased">Leased</option><option value="all">Any status</option></select></label>
+          <label className="filter-field">SORT BY<select value={filters.sort} onChange={(event) => setFilters({ ...filters, sort: event.target.value })}><option value="newest">Newest</option><option value="price_low">Price: low to high</option><option value="price_high">Price: high to low</option><option value="area_low">Area: small to large</option><option value="area_high">Area: large to small</option><option value="random">Surprise me</option></select></label>
+          <div className="filter-actions"><button className="button button-green" type="submit">Apply filters <span>↗</span></button><button className="filter-clear" type="button" onClick={clearFilters}>Clear</button></div>
+        </form>
+        <div className="results-top"><span>{loading ? 'Finding available land…' : `${listings.length} ${listings.length === 1 ? 'place' : 'places'} to begin`}</span><button className="shuffle-button" onClick={shuffleListings} type="button">Show another mix ↻</button></div>
         {error && <div className="notice notice-error">{error}</div>}
         {loading ? <div className="loading-grid">{[1, 2, 3].map((item) => <div className="skeleton" key={item} />)}</div> : listings.length ? (
           <div className="listing-grid">{listings.map((listing) => <ListingCard key={listing.id} listing={listing} />)}</div>
-        ) : <div className="empty-state"><span>↗</span><h3>No land found just yet.</h3><p>Try a different search or explore all available land.</p><button className="button button-outline" onClick={() => { setSearch(''); setUseType('All types'); loadListings('', 'All types'); }}>Clear filters</button></div>}
+        ) : <div className="empty-state"><span>↗</span><h3>No land found just yet.</h3><p>Try different filters or explore all available land.</p><button className="button button-outline" onClick={clearFilters}>Clear filters</button></div>}
       </section>
 
       <section className="manifesto">
         <div className="manifesto-mark">✳</div>
-        <div><span className="eyebrow">A LITTLE SPACE CHANGES A LOT</span><h2>Big plans need<br /><em>room to take root.</em></h2></div>
+        <div><span className="eyebrow">A LITTLE LAND CHANGES A LOT</span><h2>Big plans need<br /><em>land to take root.</em></h2></div>
         <p>We bring landowners and people with plans together. No complicated detours—just a clearer path from “what if?” to “let's do this.”</p>
         <Link className="text-link" to="/register">Make your next move <span>↗</span></Link>
       </section>
@@ -176,15 +266,41 @@ function HomePage() {
 function ListingDetail() {
   const { id: listingId } = useParams();
   const { user } = useAuth();
+  const { ids: compareIds, toggle: toggleCompare } = useCompare();
   const [listing, setListing] = useState(null);
+  const [galleryIndex, setGalleryIndex] = useState(0);
+  const [favorite, setFavorite] = useState(false);
   const [message, setMessage] = useState('');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const navigate = useNavigate();
 
   useEffect(() => {
-    api(`/listings/${listingId}`).then((data) => setListing(data.listing)).catch((requestError) => setError(requestError.message));
+    setListing(null);
+    setError('');
+    api(`/listings/${listingId}`).then((data) => {
+      setListing(data.listing);
+      setFavorite(Boolean(data.listing.is_favorite));
+      setGalleryIndex(0);
+    }).catch((requestError) => setError(requestError.message));
   }, [listingId]);
+
+  async function toggleFavorite() {
+    if (user?.role !== 'user') {
+      navigate('/login');
+      return;
+    }
+    try {
+      if (favorite) await api(`/favorites/${listing.id}`, { method: 'DELETE' });
+      else await api(`/favorites/${listing.id}`, { method: 'POST' });
+      setFavorite(!favorite);
+      setNotice(favorite ? 'Removed from your saved places.' : 'Saved to your wishlist.');
+      setError('');
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
 
   async function sendInquiry(event) {
     event.preventDefault();
@@ -203,36 +319,88 @@ function ListingDetail() {
 
   if (!listing && !error) return <main className="page-shell"><div className="loading-panel" /></main>;
   if (!listing) return <main className="page-shell"><div className="notice notice-error">{error}</div><Link to="/">Back to explore</Link></main>;
+  const gallery = listing.images?.length ? listing.images : [listing.image_url || fallbackImage];
+  const mapUrl = `https://maps.google.com/maps?q=${encodeURIComponent(listing.location)}&output=embed`;
+  const mapSearchUrl = `https://www.openstreetmap.org/search?query=${encodeURIComponent(listing.location)}`;
   return (
     <main className="detail-page page-shell">
       <Link to="/#listings" className="back-link">← Back to the land library</Link>
       <div className="detail-layout">
         <div className="detail-main">
-          <img className="detail-image" src={listing.image_url || fallbackImage} alt={listing.title} />
-          <div className="detail-title-row"><div><span className="eyebrow">{listing.land_use.toUpperCase()} · {listing.area_acres} ACRES</span><h1>{listing.title}</h1><p className="listing-location">⌖ {listing.location}</p></div><span className="availability">Available now</span></div>
-          <div className="detail-description"><h2>Room for your plans.</h2><p>{listing.description}</p></div>
+          <div className="detail-gallery">
+            <img className="detail-image" src={gallery[galleryIndex]} alt={`${listing.title} — photo ${galleryIndex + 1} of ${gallery.length}`} />
+            {gallery.length > 1 && <div className="gallery-thumbnails" aria-label="Listing photo gallery">{gallery.map((image, index) => <button key={`${image.slice(0, 60)}-${index}`} className={`gallery-thumbnail ${index === galleryIndex ? 'selected' : ''}`} onClick={() => setGalleryIndex(index)} aria-label={`Show photo ${index + 1}`} aria-pressed={index === galleryIndex}><img src={image} alt="" /></button>)}</div>}
+          </div>
+          <div className="detail-title-row"><div><span className="eyebrow">{landUseLabel(listing.land_use).toUpperCase()} · {listing.area_acres} ACRES</span><h1>{listing.title}</h1><p className="listing-location">⌖ {listing.location}</p></div><span className={`availability ${listing.status === 'leased' ? 'leased' : ''}`}>{listing.status === 'leased' ? 'Currently leased' : 'Available now'}</span></div>
+          <div className="detail-description"><h2>Land for your plans.</h2><p>{listing.description}</p></div>
           <div className="detail-description"><h2>What this land is good for.</h2><p>{listing.benefits || listing.description}</p></div>
-          <div className="detail-facts"><div><small>LAND AREA</small><strong>{listing.area_acres} acres</strong></div><div><small>LEASE TYPE</small><strong>Flexible monthly</strong></div><div><small>LAND USE</small><strong>{listing.land_use}</strong></div></div>
+          {listing.amenities && <div className="detail-description"><h2>Amenities & facilities.</h2><p>{listing.amenities}</p></div>}
+          <div className="detail-facts"><div><small>LAND AREA</small><strong>{listing.area_acres} acres</strong></div><div><small>LEASE TYPE</small><strong>Flexible monthly</strong></div><div><small>LAND USE</small><strong>{landUseLabel(listing.land_use)}</strong></div></div>
+          <section className="listing-map"><div className="dashboard-section-title"><div><span className="eyebrow">FIND THE LOCATION</span><h2>Explore the surrounding area.</h2></div><a href={mapSearchUrl} target="_blank" rel="noreferrer">Open map ↗</a></div><iframe title={`Map showing ${listing.location}`} src={mapUrl} loading="lazy" referrerPolicy="no-referrer-when-downgrade" /></section>
         </div>
         <aside className="inquiry-card">
           <span className="eyebrow">YOUR NEXT STEP</span><div className="detail-price">{money(listing.monthly_price)}<small> / month</small></div><p>Have a question or a plan for this place? Send a note to get the conversation started.</p>
           {notice && <div className="notice notice-success">{notice}</div>}
           {error && <div className="notice notice-error">{error}</div>}
+          <button className={`button button-outline button-full detail-save ${favorite ? 'is-favorite' : ''}`} onClick={toggleFavorite}>{favorite ? '♥ Saved to wishlist' : '♡ Save to wishlist'}</button>
+          <button className={`button button-outline button-full detail-compare ${compareIds.includes(listing.id) ? 'is-compared' : ''}`} onClick={() => toggleCompare(listing.id)}>{compareIds.includes(listing.id) ? '✓ Added to compare' : '⇄ Add to compare'}</button>
           {user?.role === 'user' ? (
             <>
             <div className="owner-contact"><span>LAND OWNER</span><strong>{listing.owner_name || 'Owner details available on request'}</strong></div>
-            {listing.owner_email && <a className="button button-outline button-full" href={`mailto:${listing.owner_email}?subject=${encodeURIComponent(`Land-Rental enquiry: ${listing.title}`)}`}>Email the land owner ↗</a>}
-            <ChatStarter listingId={listing.id} />
-            <form onSubmit={sendInquiry} className="form-stack">
+            {listing.status === 'available' && listing.owner_email && <a className="button button-outline button-full" href={`mailto:${listing.owner_email}?subject=${encodeURIComponent(`Land-Rental enquiry: ${listing.title}`)}`}>Email the land owner ↗</a>}
+            {listing.status === 'available' ? <ChatStarter listingId={listing.id} /> : <div className="notice">This land is not currently available for new inquiries.</div>}
+            {listing.status === 'available' && <SiteVisitBooking listingId={listing.id} />}
+            {listing.status === 'available' && <form onSubmit={sendInquiry} className="form-stack">
               <label className="form-label">A note for the owner<textarea required minLength="10" maxLength="1000" rows="5" value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Tell them what you have in mind…" /></label>
               <button className="button button-green button-full" disabled={busy}>{busy ? 'Sending…' : 'Send an inquiry'} <span>↗</span></button>
-            </form>
+            </form>}
             </>
           ) : <Link className="button button-green button-full" to="/login">Sign in to contact the owner <span>↗</span></Link>}
           <small className="form-footnote">No commitment. Just a conversation.</small>
         </aside>
       </div>
     </main>
+  );
+}
+
+function SiteVisitBooking({ listingId }) {
+  const [scheduledAt, setScheduledAt] = useState(() => {
+    const soon = new Date(Date.now() + 60 * 60 * 1000);
+    return new Date(soon.getTime() - soon.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  });
+  const [notes, setNotes] = useState('');
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const minDateTime = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+
+  async function requestVisit(event) {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const result = await api('/site-visits', {
+        method: 'POST',
+        body: JSON.stringify({ listing_id: listingId, scheduled_at: new Date(scheduledAt).toISOString(), notes }),
+      });
+      setNotice(result.message);
+      setError('');
+      setNotes('');
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="visit-form" onSubmit={requestVisit}>
+      <h3>Arrange a site visit</h3>
+      <label className="form-label">Preferred date & time<input type="datetime-local" required min={minDateTime} value={scheduledAt} onChange={(event) => setScheduledAt(event.target.value)} /></label>
+      <label className="form-label">Notes for the owner<textarea maxLength="500" rows="3" value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Anything the owner should know?" /></label>
+      {notice && <div className="notice notice-success">{notice}</div>}
+      {error && <div className="notice notice-error">{error}</div>}
+      <button className="button button-outline button-full" disabled={busy}>{busy ? 'Sending request…' : 'Request a site visit'}</button>
+    </form>
   );
 }
 
@@ -442,10 +610,11 @@ function SharedProfilePage() {
 }
 
 function AuthPage({ admin = false, mode = 'login' }) {
-  const { signIn, register, user } = useAuth();
+  const { signIn, register, registerAdmin, user } = useAuth();
   const navigate = useNavigate();
-  const [selectedRole, setSelectedRole] = useState(admin ? 'admin' : 'user');
-  const [form, setForm] = useState({ name: '', email: '', password: '' });
+  const isAdminRegister = mode === 'admin-register';
+  const [selectedRole, setSelectedRole] = useState(admin || isAdminRegister ? 'admin' : 'user');
+  const [form, setForm] = useState({ name: '', email: '', password: '', inviteCode: '' });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   if (user) return <Navigate to={user.role === 'admin' ? '/admin' : '/dashboard'} replace />;
@@ -457,6 +626,8 @@ function AuthPage({ admin = false, mode = 'login' }) {
     try {
       const signedInUser = mode === 'register'
         ? await register(form)
+        : isAdminRegister
+          ? await registerAdmin({ name: form.name, email: form.email, password: form.password, invite_code: form.inviteCode })
         : await signIn({ email: form.email, password: form.password, role: selectedRole });
       navigate(signedInUser.role === 'admin' ? '/admin' : '/dashboard');
     } catch (requestError) {
@@ -472,22 +643,25 @@ function AuthPage({ admin = false, mode = 'login' }) {
       <section className="auth-content">
         <Link to="/" className="brand auth-brand"><span className="brand-mark">L</span>Land-Rental<span className="brand-dot">.</span></Link>
         <div className="auth-form-wrap">
-          <span className="eyebrow">{mode === 'register' ? 'JOIN THE COMMUNITY' : selectedRole === 'admin' ? 'LAND-RENTAL · ADMIN' : 'WELCOME BACK'}</span>
-          <h1>{mode === 'register' ? 'Make room for more.' : selectedRole === 'admin' ? 'Admin sign in.' : 'Good to see you.'}</h1>
-          <p>{mode === 'register' ? 'Create a renter account and start exploring.' : selectedRole === 'admin' ? 'Sign in with your administrator account.' : 'Sign in to pick up where you left off.'}</p>
+          <span className="eyebrow">{mode === 'register' ? 'JOIN THE COMMUNITY' : isAdminRegister ? 'ADMIN INVITATION' : selectedRole === 'admin' ? 'LAND-RENTAL · ADMIN' : 'WELCOME BACK'}</span>
+          <h1>{mode === 'register' ? 'Find land to get started.' : isAdminRegister ? 'Create an admin account.' : selectedRole === 'admin' ? 'Admin sign in.' : 'Good to see you.'}</h1>
+          <p>{mode === 'register' ? 'Create a renter account and start exploring.' : isAdminRegister ? 'Create your administrator account with your own name and a valid invitation code.' : selectedRole === 'admin' ? 'Sign in with your administrator account.' : 'Sign in to pick up where you left off.'}</p>
           {error && <div className="notice notice-error">{error}</div>}
           <form onSubmit={submit} className="form-stack">
-            {mode === 'register' && <label className="form-label">Your name<input required minLength="2" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder="e.g. Aanya Sharma" autoComplete="name" /></label>}
+            {(mode === 'register' || isAdminRegister) && <label className="form-label">Your name<input required minLength="2" maxLength="80" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder="e.g. Aanya Sharma" autoComplete="name" /></label>}
             {mode === 'login' && <div className="role-selector" role="radiogroup" aria-label="Select account type">
               <button type="button" role="radio" aria-checked={selectedRole === 'user'} className={selectedRole === 'user' ? 'selected' : ''} onClick={() => setSelectedRole('user')}>Renter / User</button>
               <button type="button" role="radio" aria-checked={selectedRole === 'admin'} className={selectedRole === 'admin' ? 'selected' : ''} onClick={() => setSelectedRole('admin')}>Admin</button>
             </div>}
-            <label className="form-label">Email address<input required type="email" pattern={mode === 'register' || selectedRole === 'user' ? '[^\\s@]+@gmail\\.com' : undefined} title={mode === 'register' || selectedRole === 'user' ? 'Use a Gmail address ending in @gmail.com' : undefined} value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} placeholder={mode === 'login' && selectedRole === 'admin' ? 'admin.land.rental.demo@gmail.com' : 'you@gmail.com'} autoComplete="email" /></label>
-            <label className="form-label">Password<input required type="password" minLength={mode === 'register' ? 8 : undefined} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} placeholder={mode === 'register' ? 'At least 8 characters' : 'Enter your password'} autoComplete={mode === 'register' ? 'new-password' : 'current-password'} /></label>
-            <button className="button button-green button-full auth-submit" disabled={busy}>{busy ? 'One moment…' : mode === 'register' ? 'Create my account' : 'Sign in'} <span>↗</span></button>
+            <label className="form-label">Email address<input required type="email" pattern={mode === 'register' || isAdminRegister || selectedRole === 'user' ? '[^\\s@]+@gmail\\.com' : undefined} title={mode === 'register' || isAdminRegister || selectedRole === 'user' ? 'Use a Gmail address ending in @gmail.com' : undefined} value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} placeholder={mode === 'login' && selectedRole === 'admin' ? 'admin.land.rental.demo@gmail.com' : 'you@gmail.com'} autoComplete="email" /></label>
+            <label className="form-label">Password<input required type="password" minLength={mode === 'login' ? undefined : 8} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} placeholder={mode === 'login' ? 'Enter your password' : 'At least 8 characters'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} /></label>
+            {isAdminRegister && <label className="form-label">Admin invitation code<input required type="password" autoComplete="one-time-code" value={form.inviteCode} onChange={(event) => setForm({ ...form, inviteCode: event.target.value })} placeholder="Enter the private code" /></label>}
+            <button className="button button-green button-full auth-submit" disabled={busy}>{busy ? 'One moment…' : mode === 'register' ? 'Create my account' : isAdminRegister ? 'Create admin account' : 'Sign in'} <span>↗</span></button>
           </form>
-          {!admin && <p className="auth-switch">{mode === 'register' ? 'Already have an account?' : 'New to Land-Rental?'} <Link to={mode === 'register' ? '/login' : '/register'}>{mode === 'register' ? 'Log in' : 'Create an account'}</Link></p>}
-          {admin && <p className="auth-switch"><Link to="/login">← Back to renter sign in</Link></p>}
+          {mode === 'register' && <p className="auth-switch">Already have an account? <Link to="/login">Log in</Link></p>}
+          {isAdminRegister && <p className="auth-switch">Already have an admin account? <Link to="/admin/login">Sign in</Link></p>}
+          {mode === 'login' && <p className="auth-switch">{selectedRole === 'admin' ? 'Need an admin account?' : 'New to Land-Rental?'} <Link to={selectedRole === 'admin' ? '/admin/register' : '/register'}>{selectedRole === 'admin' ? 'Create an admin account' : 'Create a user account'}</Link></p>}
+          {mode === 'login' && admin && <p className="auth-switch"><Link to="/login">← Back to renter sign in</Link></p>}
         </div>
         <span className="auth-legal">By continuing, you agree to use Land-Rental responsibly.</span>
       </section>
@@ -495,10 +669,52 @@ function AuthPage({ admin = false, mode = 'login' }) {
   );
 }
 
+function ComparePage() {
+  const { ids, remove, clear, notice } = useCompare();
+  const [listings, setListings] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    if (!ids.length) {
+      setListings([]);
+      setError('');
+      setLoading(false);
+      return () => { active = false; };
+    }
+    setLoading(true);
+    Promise.all(ids.map((id) => api(`/listings/${id}`).then((result) => result.listing)))
+      .then((items) => { if (active) { setListings(items); setError(''); } })
+      .catch((requestError) => { if (active) setError(requestError.message); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [ids]);
+
+  return (
+    <main className="page-shell compare-page">
+      <div className="dashboard-heading"><div><span className="eyebrow">SIDE BY SIDE</span><h1>Compare places.</h1><p>Review the details together before choosing your next step.</p></div>{ids.length > 0 && <button className="button button-outline" onClick={clear}>Clear comparison</button>}</div>
+      {notice && <div className="notice notice-error">{notice}</div>}
+      {error && <div className="notice notice-error">{error}</div>}
+      {loading ? <div className="loading-panel" /> : listings.length ? (
+        <div className="compare-table-wrap"><table className="compare-table"><thead><tr><th>LAND DETAILS</th>{listings.map((listing) => <th key={listing.id}><div className="compare-property"><Link to={`/listings/${listing.id}`}><img src={listing.image_url || fallbackImage} alt={listing.title} /><strong>{listing.title}</strong></Link><button className="text-button" onClick={() => remove(listing.id)}>Remove</button></div></th>)}</tr></thead><tbody>
+          <tr><th>Location</th>{listings.map((listing) => <td key={listing.id}>{listing.location}</td>)}</tr>
+          <tr><th>Monthly rent</th>{listings.map((listing) => <td key={listing.id}><strong>{money(listing.monthly_price)}</strong></td>)}</tr>
+          <tr><th>Land area</th>{listings.map((listing) => <td key={listing.id}>{listing.area_acres} acres</td>)}</tr>
+          <tr><th>Land use</th>{listings.map((listing) => <td key={listing.id}>{landUseLabel(listing.land_use)}</td>)}</tr>
+          <tr><th>Availability</th>{listings.map((listing) => <td key={listing.id}><span className={`status-pill status-${listing.status}`}>{listing.status}</span></td>)}</tr>
+          <tr><th>Amenities</th>{listings.map((listing) => <td key={listing.id}>{listing.amenities || 'Not specified'}</td>)}</tr>
+          <tr><th>About</th>{listings.map((listing) => <td key={listing.id}>{listing.description}</td>)}</tr>
+        </tbody></table></div>
+      ) : <div className="empty-dashboard"><span>⇄</span><div><h3>Choose places to compare.</h3><p>Add up to three listings using the compare button on any land card.</p></div><Link to="/#listings" className="text-link">Explore available land ↗</Link></div>}
+    </main>
+  );
+}
+
 function UserDashboard() {
   const { user } = useAuth();
   const [searchParams] = useSearchParams();
-  const [data, setData] = useState({ favorites: [], inquiries: [] });
+  const [data, setData] = useState({ favorites: [], inquiries: [], site_visits: [] });
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -509,12 +725,28 @@ function UserDashboard() {
     setData((current) => ({ ...current, favorites: current.favorites.filter((item) => item.id !== listingId) }));
   }
 
+  async function cancelSiteVisit(visitId) {
+    try {
+      await api(`/site-visits/${visitId}/cancel`, { method: 'PATCH' });
+      setData((current) => ({
+        ...current,
+        site_visits: current.site_visits.map((visit) => visit.id === visitId ? { ...visit, status: 'cancelled' } : visit),
+      }));
+      setError('');
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
   return (
     <main className="dashboard-page page-shell">
       <div className="dashboard-heading"><div><span className="eyebrow">YOUR LR RENTAL SPACE</span><h1>Welcome back, {user?.name.split(' ')[0]}.</h1><p>Your saved places and conversations, all in one spot.</p></div><Link className="button button-green" to="/#listings">Explore land <span>↗</span></Link></div>
       {error && <div className="notice notice-error">{error}</div>}
       <section className="dashboard-section"><div className="dashboard-section-title"><div><span className="eyebrow">THE SHORTLIST</span><h2>Places you've saved</h2></div><span className="count-pill">{data.favorites.length}</span></div>
         {data.favorites.length ? <div className="listing-grid">{data.favorites.map((listing) => <ListingCard key={listing.id} listing={listing} saved onFavorite={removeFavorite} />)}</div> : <div className="empty-dashboard"><span>♡</span><div><h3>Your shortlist starts here.</h3><p>Save a place that feels right, then come back when you're ready.</p></div><Link to="/#listings" className="text-link">Explore available land ↗</Link></div>}
+      </section>
+      <section className="dashboard-section"><div className="dashboard-section-title"><div><span className="eyebrow">YOUR PLANS</span><h2>Site visit requests</h2></div><span className="count-pill">{data.site_visits.length}</span></div>
+        {data.site_visits.length ? <div className="visit-list">{data.site_visits.map((visit) => <article className="visit-row" key={visit.id}><div><Link to={`/listings/${visit.listing_id}`}><strong>{visit.listing_title}</strong></Link><span>{visit.listing_location}</span><time>{new Date(visit.scheduled_at).toLocaleString()}</time>{visit.notes && <p>{visit.notes}</p>}</div><div className="visit-status"><span className={`status-pill status-${visit.status}`}>{visit.status}</span>{visit.status === 'requested' && <button className="text-button" onClick={() => cancelSiteVisit(visit.id)}>Cancel request</button>}</div></article>)}</div> : <div className="empty-dashboard"><span>⌖</span><div><h3>No site visits booked.</h3><p>Request a visit from any available listing's detail page.</p></div><Link to="/#listings" className="text-link">Explore available land ↗</Link></div>}
       </section>
       <section className="dashboard-section"><div className="dashboard-section-title"><div><span className="eyebrow">THE CONVERSATION</span><h2>Your inquiries</h2></div><span className="count-pill">{data.inquiries.length}</span></div>
         {data.inquiries.length ? <div className="inquiry-list">{data.inquiries.map((item) => <article className="inquiry-row" key={item.id}><div><strong>{item.listing_title}</strong><span>{item.listing_location}</span><p>{item.message}</p></div><span className={`status-pill status-${item.status}`}>{item.status}</span></article>)}</div> : <div className="empty-dashboard"><span>↗</span><div><h3>No conversations yet.</h3><p>Have a question about a listing? Send an inquiry to get started.</p></div></div>}
@@ -524,7 +756,16 @@ function UserDashboard() {
   );
 }
 
-const emptyListing = { title: '', location: '', area_acres: '', monthly_price: '', land_use: 'Agriculture', description: '', benefits: '', image_url: '', owner_name: '', owner_email: '', status: 'available' };
+const emptyListing = { title: '', location: '', area_acres: '', monthly_price: '', land_use: 'Agriculture', description: '', benefits: '', amenities: '', gallery_images: [], image_url: '', owner_name: '', owner_email: '', status: 'available' };
+
+function readImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
 
 function AdminPage() {
   const [overview, setOverview] = useState({ stats: {}, listings: [], inquiries: [] });
@@ -551,7 +792,7 @@ function AdminPage() {
 
   function startEdit(listing) {
     setEditing(listing.id);
-    setForm({ ...listing });
+    setForm({ ...listing, gallery_images: Array.isArray(listing.gallery_images) ? listing.gallery_images : [] });
   }
 
   async function saveListing(event) {
@@ -593,7 +834,7 @@ function AdminPage() {
   const { user } = useAuth();
   return (
     <main className="admin-page page-shell">
-      <div className="admin-heading"><div><span className="eyebrow">LAND-RENTAL · CONTROL ROOM</span><h1>Good morning, {user?.name.split(' ')[0]}.</h1><p>A clear view of the places and people on Land-Rental.</p></div><button className="button button-dark" onClick={startCreate}>＋ Add a listing</button></div>
+      <div className="admin-heading"><div><span className="eyebrow">LAND-RENTAL · CONTROL PANEL</span><h1>Good morning, {user?.name}.</h1><p>A clear view of the places and people on Land-Rental.</p></div><button className="button button-dark" onClick={startCreate}>＋ Add a listing</button></div>
       {error && <div className="notice notice-error">{error}</div>}
       <div className="stats-grid">
         <div className="stat-card"><span>ALL LISTINGS</span><strong>{overview.stats.listings ?? '—'}</strong><small>Places on Land-Rental</small></div>
@@ -613,9 +854,10 @@ function AdminPage() {
       <section className="admin-section"><div className="dashboard-section-title"><div><span className="eyebrow">OWNER MESSAGES</span><h2>Renter contact inbox</h2></div></div><ChatPanel admin /></section>
       {editing !== null && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setEditing(null); }}><section className="listing-modal"><div className="modal-heading"><div><span className="eyebrow">{editing === 'new' ? 'GROW THE LIBRARY' : 'UPDATE THE DETAILS'}</span><h2>{editing === 'new' ? 'Add a place.' : 'Edit listing.'}</h2></div><button className="icon-button" onClick={() => setEditing(null)} aria-label="Close">×</button></div>
         <form className="form-stack" onSubmit={saveListing}>
-          <div className="form-grid"><label className="form-label">Listing title<input required value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /></label><label className="form-label">Location<input required value={form.location} onChange={(event) => setForm({ ...form, location: event.target.value })} placeholder="City, State" /></label><label className="form-label">Area (acres)<input required type="number" min="0.1" step="0.1" value={form.area_acres} onChange={(event) => setForm({ ...form, area_acres: event.target.value })} /></label><label className="form-label">Monthly rent (INR)<input required type="number" min="0" value={form.monthly_price} onChange={(event) => setForm({ ...form, monthly_price: event.target.value })} /></label><label className="form-label">Land use<select value={form.land_use} onChange={(event) => setForm({ ...form, land_use: event.target.value })}><option>Agriculture</option><option>Orchard</option><option>Commercial</option><option>Recreation</option></select></label><label className="form-label">Status<select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value })}><option value="available">Available</option><option value="leased">Leased</option></select></label></div>
+          <div className="form-grid"><label className="form-label">Land title<input required value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder="e.g. Jaipur farmland for lease" /></label><label className="form-label">Location<input required value={form.location} onChange={(event) => setForm({ ...form, location: event.target.value })} placeholder="City, State" /></label><label className="form-label">Area (acres)<input required type="number" min="0.1" step="0.1" value={form.area_acres} onChange={(event) => setForm({ ...form, area_acres: event.target.value })} /></label><label className="form-label">Monthly rent (INR)<input required type="number" min="0" value={form.monthly_price} onChange={(event) => setForm({ ...form, monthly_price: event.target.value })} /></label><label className="form-label">Land use<select value={form.land_use} onChange={(event) => setForm({ ...form, land_use: event.target.value })}><option>Agriculture</option><option value="Residential">Residential land</option><option>Orchard</option><option>Commercial</option><option>Recreation</option></select></label><label className="form-label">Status<select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value })}><option value="available">Available</option><option value="leased">Leased</option></select></label></div>
           <div className="form-grid"><label className="form-label">Land owner's name<input required value={form.owner_name} onChange={(event) => setForm({ ...form, owner_name: event.target.value })} /></label><label className="form-label">Owner Gmail<input required type="email" pattern={'[^\\s@]+@gmail\\.com'} title="Owner email must end in @gmail.com" value={form.owner_email} onChange={(event) => setForm({ ...form, owner_email: event.target.value })} placeholder="owner@gmail.com" /></label></div>
           <label className="form-label">Why is this land beneficial?<textarea required minLength="10" rows="3" value={form.benefits} onChange={(event) => setForm({ ...form, benefits: event.target.value })} placeholder="Describe water access, soil, roads, permitted uses, or other benefits…" /></label>
+          <label className="form-label">Amenities & facilities (comma-separated)<input maxLength="1000" value={form.amenities || ''} onChange={(event) => setForm({ ...form, amenities: event.target.value })} placeholder="Water, road access, electricity…" /></label>
           <label className="form-label">Full land description<textarea required minLength="10" rows="4" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label>
           <label className="form-label">Land photo<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={(event) => {
             const file = event.target.files?.[0];
@@ -632,6 +874,26 @@ function AdminPage() {
           }} /></label>
           {form.image_url && <img className="listing-image-preview" src={form.image_url} alt="Selected land preview" />}
           <label className="form-label">Or use an image URL<input type="url" value={form.image_url.startsWith('data:image/') ? '' : form.image_url} onChange={(event) => setForm({ ...form, image_url: event.target.value })} placeholder="https://…" /></label>
+          <label className="form-label">Additional gallery photos (up to 4)<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={async (event) => {
+            const files = Array.from(event.target.files || []);
+            event.target.value = '';
+            if (form.gallery_images.length + files.length > 4) {
+              setError('Add no more than four extra gallery photos.');
+              return;
+            }
+            if (files.some((file) => file.size > 2 * 1024 * 1024)) {
+              setError('Each gallery photo must be smaller than 2 MB.');
+              return;
+            }
+            try {
+              const images = await Promise.all(files.map(readImageFile));
+              setForm((current) => ({ ...current, gallery_images: [...current.gallery_images, ...images] }));
+              setError('');
+            } catch (requestError) {
+              setError(requestError.message);
+            }
+          }} /></label>
+          {!!form.gallery_images.length && <div className="gallery-upload-previews">{form.gallery_images.map((image, index) => <div key={`${image.slice(0, 40)}-${index}`}><img src={image} alt={`Additional gallery photo ${index + 1}`} /><button type="button" className="text-button" onClick={() => setForm((current) => ({ ...current, gallery_images: current.gallery_images.filter((_, itemIndex) => itemIndex !== index) }))}>Remove</button></div>)}</div>}
           <div className="modal-actions"><button className="button button-outline" type="button" onClick={() => setEditing(null)}>Cancel</button><button className="button button-green" disabled={busy}>{busy ? 'Saving…' : 'Save listing'} <span>↗</span></button></div>
         </form></section></div>}
     </main>
@@ -705,21 +967,25 @@ export default function App() {
   const [theme] = useState(localStorage.getItem('lrental_theme') || 'light');
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   return (
-    <div className="app-shell">
-      <Header />
-      <Routes>
-        <Route path="/" element={<HomePage />} />
-        <Route path="/listings/:id" element={<ListingDetail />} />
-        <Route path="/login" element={<AuthPage />} />
-        <Route path="/admin/login" element={<AuthPage admin />} />
-        <Route path="/register" element={<AuthPage mode="register" />} />
-        <Route path="/dashboard" element={<ProtectedRoute role="user"><UserDashboard /></ProtectedRoute>} />
-        <Route path="/profile" element={<ProtectedRoute role="user"><ProfilePage /></ProtectedRoute>} />
-        <Route path="/members/:id" element={<SignedInRoute><SharedProfilePage /></SignedInRoute>} />
-        <Route path="/admin" element={<ProtectedRoute role="admin"><AdminPage /></ProtectedRoute>} />
-        <Route path="/practicals" element={<PracticalsPage />} />
-        <Route path="*" element={<main className="page-shell not-found"><span className="eyebrow">404 · THIS PLACE ISN'T ON THE MAP</span><h1>Well, that's a plot twist.</h1><Link className="button button-green" to="/">Return to Land-Rental</Link></main>} />
-      </Routes>
-    </div>
+    <CompareProvider>
+      <div className="app-shell">
+        <Header />
+        <Routes>
+          <Route path="/" element={<HomePage />} />
+          <Route path="/listings/:id" element={<ListingDetail />} />
+          <Route path="/compare" element={<ComparePage />} />
+          <Route path="/login" element={<AuthPage />} />
+          <Route path="/admin/login" element={<AuthPage admin />} />
+          <Route path="/admin/register" element={<AuthPage admin mode="admin-register" />} />
+          <Route path="/register" element={<AuthPage mode="register" />} />
+          <Route path="/dashboard" element={<ProtectedRoute role="user"><UserDashboard /></ProtectedRoute>} />
+          <Route path="/profile" element={<ProtectedRoute role="user"><ProfilePage /></ProtectedRoute>} />
+          <Route path="/members/:id" element={<SignedInRoute><SharedProfilePage /></SignedInRoute>} />
+          <Route path="/admin" element={<ProtectedRoute role="admin"><AdminPage /></ProtectedRoute>} />
+          <Route path="/practicals" element={<PracticalsPage />} />
+          <Route path="*" element={<main className="page-shell not-found"><span className="eyebrow">404 · THIS PLACE ISN'T ON THE MAP</span><h1>Well, that's a plot twist.</h1><Link className="button button-green" to="/">Return to Land-Rental</Link></main>} />
+        </Routes>
+      </div>
+    </CompareProvider>
   );
 }
